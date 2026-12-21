@@ -12,7 +12,7 @@ export function translationText(data, mode) {
 
 // Run after sanitization. Only replace text nodes in the current document.
 // Never interpret model output as markup or replace any URL or attribute.
-export function applyTranslation(root, data, mode) {
+export function mailTextNodes(root) {
     const walker = root.ownerDocument.createTreeWalker(root, 4)
     const nodes = []
     let node
@@ -21,6 +21,11 @@ export function applyTranslation(root, data, mode) {
             'head,script,style,noscript,template,iframe,object,embed,svg,math,code,pre[translate="no"],[hidden],[translate="no"]'
         )) nodes.push(node)
     }
+    return nodes
+}
+
+export function applyTranslation(root, data, mode) {
+    const nodes = mailTextNodes(root)
     if (nodes.length !== data.lines.length || nodes.some((n, i) => n.data.trim() !== data.input.lines[i])) {
         const fallback = root.ownerDocument.createElement('div')
         fallback.style.whiteSpace = 'pre-wrap'

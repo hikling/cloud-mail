@@ -2,7 +2,7 @@
   <div class="translation-status" :class="{ failed: !busy }">
     <template v-if="busy">
       <span class="spinner" aria-hidden="true"></span>
-      <span role="status">{{ $t('tr.loading') }}</span>
+      <span role="status">{{ progress != null && progress < 100 ? $t('tr.downloading', { progress }) : $t('tr.loading') }}</span>
       <span class="elapsed">{{ $t('tr.elapsed', { seconds }) }}</span>
       <button type="button" @click="$emit('cancel')">{{ $t('cancel') }}</button>
     </template>
@@ -10,14 +10,15 @@
       <span role="alert">{{ error }}</span>
       <button type="button" @click="$emit('retry')">{{ $t('tr.retry') }}</button>
     </template>
+    <button type="button" v-if="downloadable" @click="$emit('install')">{{ $t('tr.install') }}</button>
   </div>
 </template>
 
 <script setup>
 import { ref, watch } from 'vue'
 
-const props = defineProps({ busy: Boolean, error: String })
-defineEmits(['cancel', 'retry'])
+const props = defineProps({ busy: Boolean, error: String, downloadable: Boolean, progress: Number })
+defineEmits(['cancel', 'retry', 'install'])
 
 // Keep the ticking clock isolated from the potentially large email DOM.
 const seconds = ref(0)
@@ -34,6 +35,7 @@ watch(() => props.busy, (busy, _, onCleanup) => {
 .translation-status {
   display: flex;
   flex-shrink: 0;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 8px 16px;

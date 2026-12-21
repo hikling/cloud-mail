@@ -54,7 +54,8 @@
       </button>
     </div>
 
-    <TranslationStatus v-if="busy || error" :busy="busy" :error="error" @cancel="cancel" @retry="translate()" />
+    <TranslationStatus v-if="busy || error" :busy="busy" :error="error" :progress="progress"
+                       :downloadable="!!downloadPlan" @install="installTranslation" @cancel="cancel" @retry="translate()" />
     <el-scrollbar class="scrollbar">
       <div class="container">
         <h1 class="email-title">
@@ -63,6 +64,8 @@
         </h1>
         <div class="translation-bar glass-card" v-if="enabled && data" aria-live="polite">
           <Icon icon="lucide:languages" width="17" />
+          <span v-if="data.partial" role="status" class="partial-note">{{ $t('tr.partial') }}</span>
+          <span v-if="data.engine === 'browser'">{{ $t('tr.local') }}</span>
           <span v-if="data.skipped">{{ $t('tr.same') }}</span>
           <span v-else-if="data.source && data.source !== 'und'">{{ languages[data.source] || data.source }} →</span>
           <el-select size="small" style="width: 126px" :model-value="target" :disabled="busy"
@@ -231,7 +234,8 @@ const email = computed(() => emailStore.contentData.email || {
   recipient: '[]',
 })
 
-const { enabled, target, mode, data, active, busy, error, translate, toggle, cancel } = useTranslation(email)
+const { enabled, target, mode, data, active, busy, error, translate, toggle, cancel,
+  progress, downloadPlan, installTranslation } = useTranslation(email)
 const translateLabel = computed(() => t(busy.value ? 'tr.cancel' : active.value ? 'tr.showOriginal' : 'tr.translate'))
 
 const ccText = computed(() => formateReceive(email.value.cc))
@@ -479,6 +483,7 @@ const handleDelete = () => {
   overflow: hidden;
 }
 
+.partial-note { flex-basis: 100%; color: var(--text-primary); }
 .translation-bar {
   display: flex;
   align-items: center;

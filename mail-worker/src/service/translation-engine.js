@@ -1,3 +1,4 @@
+import { fastTranslate, MT_MODEL } from './translation-fast';
 import { parseHTML } from 'linkedom';
 import { languages } from './translation-config';
 import { TranslationError, providerError, readTranslationResult, validateBatch, recoveryRequest } from './translation-response';
@@ -95,8 +96,43 @@ const TOTAL_TIMEOUT_MS = 45000;
 
 export class TranslationTimeout extends Error {}
 
-export async function translatePrepared(ai, config, target, prepared, skipSame) {
-	const deadline = Date.now() + TOTAL_TIMEOUT_MS;
+function renderRows(rows, source) {
+	const [subject, ...lines] = rows.map(row => restore(row.parts.join(''), row.saved));
+	return { source, subject, lines };
+}
+
+export async function translateWithFallback(ai, config, target, prepared, skipSame, knownSource, attempts) {
+	const started = Date.now();
+	const fast = config.fast ? await fastTranslate(ai, prepared, target, knownSource) : null;
+	if (fast) attempts?.push({ model: MT_MODEL, elapsedMs: Date.now() - started, error: fast.error });
+	const completed = fast?.completed || new Set();
+	if (['trAiQuota', 'trAiAccess', 'trAiBusy'].includes(fast?.error?.key)) {
+		if (!completed.size) throw fast.error;
+		return { ...renderRows(prepared.rows, fast.source), engine: MT_MODEL, partial: true };
+	}
+	const batches = prepared.batches.map(batch => batch.filter(item => !completed.has(item))).filter(batch => batch.length);
+	if (!batches.length) return { ...renderRows(prepared.rows, fast.source), engine: MT_MODEL };
+
+	const engine = completed.size ? MT_MODEL + ' + ' + config.model : config.model;
+	const startChat = Date.now();
+	let error;
+	try {
+		const result = await translatePrepared(ai, config, target, { ...prepared, batches }, skipSame, {
+			previousSource: completed.size ? fast.source : null,
+			budget: config.fast ? (batches.length === 1 ? 8500 : 12000) : TOTAL_TIMEOUT_MS
+		});
+		if (knownSource && result.lines[0] === prepared.batches[0][0].part) throw new TranslationError('trIncomplete');
+		return { ...result, engine };
+	} catch (err) {
+		error = err;
+		throw err;
+	} finally {
+		attempts?.push({ model: config.model, elapsedMs: Date.now() - startChat, error });
+	}
+}
+
+export async function translatePrepared(ai, config, target, prepared, skipSame, options = {}) {
+	const deadline = Date.now() + (options.budget || TOTAL_TIMEOUT_MS);
 	const controller = new AbortController();
 	const { signal } = controller;
 	const sources = new Array(prepared.batches.length);
@@ -185,9 +221,20 @@ export async function translatePrepared(ai, config, target, prepared, skipSame) 
 		}
 	}
 
-	await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, prepared.batches.length) }, consume));
-	const source = sources.find(code => code && code !== 'und') || sources.find(Boolean);
+	let partial = false;
+	try {
+		await Promise.all(Array.from({ length: Math.min(MAX_PARALLEL, prepared.batches.length) }, consume));
+	} catch (err) {
+		// Each batch writes only after validation. Timed-out parts still hold the
+		// original masked strings and can be restored without inventing content.
+		const recoverable = err instanceof TranslationTimeout ||
+			['trTimeout', 'trFormat', 'trProtection', 'trIncomplete', 'trAiService'].includes(err.key);
+		if (!recoverable || (!options.previousSource && !sources.some(Boolean))) throw err;
+		partial = true;
+	}
+	const source = options.previousSource || sources.find(code => code && code !== 'und') || sources.find(Boolean);
 	if (!source) return { source: target, skipped: true };
-	const [subject, ...lines] = prepared.rows.map(row => restore(row.parts.join(''), row.saved));
-	return { source, subject, lines };
+	const output = renderRows(prepared.rows, source);
+	if (partial) output.partial = true;
+	return output;
 }

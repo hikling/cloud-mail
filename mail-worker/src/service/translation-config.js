@@ -4,7 +4,7 @@ export const languages = {
 };
 
 const defaults = {
-	enabled: true, auto: false, target: 'zh-CN', mode: 'translated', skipSame: true,
+	fast: true, enabled: true, auto: false, target: 'zh-CN', mode: 'translated', skipSame: true,
 	cache: true, days: 30, maxChars: 30000, daily: 100, model: '@cf/google/gemma-4-26b-a4b-it'
 };
 
@@ -18,6 +18,8 @@ export function translationConfig(value = {}) {
 			config[key] = value[key];
 		}
 	}
+	// Upgrade the old default automatically, but keep explicitly selected chat models.
+	if (!Object.hasOwn(value, 'fast') && config.model !== defaults.model) config.fast = false;
 	const inRange = (n, max) => Number.isInteger(n) && n >= 1 && n <= max;
 	if (!Object.hasOwn(languages, config.target) || !['translated', 'both'].includes(config.mode)
 		|| !inRange(config.days, 365) || !inRange(config.daily, 10000) || !inRange(config.maxChars, 60000)

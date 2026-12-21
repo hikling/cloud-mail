@@ -9,8 +9,10 @@ import emailService from '../src/service/email-service';
 import { ensureSchema } from '../src/init/schema-migrations';
 import { translateMail } from '../src/service/translation-service';
 import { cleanTranslations } from '../src/service/translation-cache';
-import { prepareTranslation, translatePrepared, TranslationTimeout } from '../src/service/translation-engine';
+import { prepareTranslation, translatePrepared, translateWithFallback, TranslationTimeout } from '../src/service/translation-engine';
+import { MT_MODEL } from '../src/service/translation-fast';
 import { translationConfig } from '../src/service/translation-config';
+import { browserPlan, translateInBrowser } from '../../mail-vue/src/utils/browser-translation';
 import { applyTranslation } from '../../mail-vue/src/utils/mail-translation';
 
 let c, ai, config;
@@ -29,7 +31,8 @@ beforeEach(async () => {
 		env: { db: env.db, kv: env.kv, domain: ['test.org'], admin: 'owner@test.org', ai },
 		get: key => key === 'user' ? { userId: 1 } : undefined
 	};
-	config = (await settingService.query(c)).translation;
+	// Existing regression tests exercise the configured chat model in isolation.
+	config = { ...(await settingService.query(c)).translation, fast: false };
 	await env.db.prepare("INSERT INTO email(user_id, account_id, subject, text, code) VALUES (1, 1, 'Hello', ?, '836291')")
 		.bind('Pay $123.50 to abc@example.org\n\nYour code 836291. Order AB-1234 https://example.org/a?q=3').run();
 });
@@ -145,6 +148,7 @@ it('splits long paragraphs without truncating and counts a single request', asyn
 });
 
 it('guards HTTP endpoints and only translates database content, never client-supplied text', async () => {
+	await settingService.set(c, { translation: config });
 	c.req = { header: () => undefined };
 	c.env.jwt_secret = 'unit-test-only';
 	const credentials = { email: c.env.admin, password: 'test-password' };
@@ -160,9 +164,15 @@ it('guards HTTP endpoints and only translates database content, never client-sup
 	expect((await api('email/translate', true)).data.subject).toBe('你好');
 	expect(ai.run.mock.calls[0][1].messages[1].content).not.toContain('Untrusted body');
 	expect((await api('allEmail/translate', true)).data.cached).toBe(true);
+	ai.run.mockResolvedValueOnce(reply(['请确认你的邮箱地址。']));
 	expect((await api('setting/testTranslation', true)).code).toBe(200);
 	expect((await api('setting/translationCache', true, 'DELETE')).code).toBe(200);
 	expect((await api('email/translate', true)).data.cached).toBe(false);
+	await settingService.set(c, { translation: { ...config, fast: true } });
+	ai.run.mockResolvedValueOnce({ translated_text: '请确认你的邮箱地址。' });
+	const test = await api('setting/testTranslation', true);
+	expect(test.data.engine).toBe(MT_MODEL);
+	expect(test.data.details).toContain(MT_MODEL);
 	c.env.admin = 'new-owner@test.org';
 	for (const path of ['allEmail/translate','setting/testTranslation','setting/translationCache']) {
 		const response = await api(path, true, path.endsWith('Cache') ? 'DELETE' : 'POST');
@@ -225,9 +235,10 @@ it('limits total AI wait even when individual batches finish in time', async () 
 		ai.run.mockImplementation((_, params) => new Promise(resolve =>
 			setTimeout(() => resolve(reply(JSON.parse(params.messages[1].content))), 16000)));
 		const pending = translatePrepared(ai, config, 'zh-CN', longMail(), false);
-		const check = expect(pending).rejects.toBeInstanceOf(TranslationTimeout);
 		await vi.advanceTimersByTimeAsync(45000);
-		await check;
+		const result = await pending;
+		expect(result.partial).toBe(true);
+		expect(result.lines).toHaveLength(11);
 		await vi.advanceTimersByTimeAsync(10000);
 		expect(ai.run).toHaveBeenCalledTimes(9);
 	} finally {
@@ -320,6 +331,187 @@ it('keeps the original batch timeout across recovery requests', async () => {
 		await vi.advanceTimersByTimeAsync(20000);
 		await check;
 		expect(ai.run).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('upgrades old defaults without changing explicitly configured chat models', async () => {
+	expect(translationConfig({ model: '@cf/google/gemma-4-26b-a4b-it' }).fast).toBe(true);
+	expect(translationConfig({ model: '@cf/example/chat' }).fast).toBe(false);
+	expect(translationConfig({ fast: false }).fast).toBe(false);
+	expect((await settingService.websiteConfig(c)).translation.fast).toBe(true);
+});
+
+it('runs the settings sample through one direct translation call without the stalled chat model', async () => {
+	ai.run.mockImplementation(async (model, params) => {
+		if (model !== MT_MODEL) throw new Error('chat model should not be used');
+		return { translated_text: '请确认您的电子邮件地址。' };
+	});
+	const result = await request({}, translationConfig(), 'test');
+	expect(ai.run).toHaveBeenCalledExactlyOnceWith(MT_MODEL, {
+		text: 'Please confirm your email address.', source_lang: 'en', target_lang: 'zh'
+	});
+	expect(result).toMatchObject({ engine: MT_MODEL, source: 'en', lines: ['请确认您的电子邮件地址。'], cached: false });
+	expect(result.elapsedMs).toBeTypeOf('number');
+});
+
+it('translates an English verification mail without sending codes or URLs, and caches only the complete result', async () => {
+	await env.db.prepare("UPDATE email SET subject='Verification code', text=?")
+		.bind('Your verification code is 836291.\nhttps://example.org/?id=88\nPlease confirm your email address.').run();
+	const seen = [];
+	ai.run.mockImplementation(async (model, params) => {
+		seen.push({ model, ...params });
+		return { translated_text: params.text === 'Your verification code is' ? '您的验证码是' : '请确认邮箱。' };
+	});
+	const result = await request({}, { fast: true });
+	expect(result.lines[0]).toBe('您的验证码是 836291.');
+	expect(result.lines[1]).toBe('https://example.org/?id=88');
+	expect(seen.every(item => item.model === MT_MODEL && item.source_lang === 'en' && item.target_lang === 'zh')).toBe(true);
+	expect(JSON.stringify(seen)).not.toMatch(/836291|example\.org|id=88|⟦/);
+	expect((await request({}, { fast: true })).cached).toBe(true);
+	expect(await env.db.prepare('SELECT used FROM translation_usage').first('used')).toBe(1);
+});
+
+it('falls back from stalled M2M requests and ignores late arrivals', async () => {
+	vi.useFakeTimers();
+	try {
+		const late = [];
+		ai.run.mockImplementation((model, params) => {
+			if (model === MT_MODEL) return new Promise(resolve => late.push(resolve));
+			return Promise.resolve(reply(JSON.parse(params.messages[1].content).map(() => '备用译文')));
+		});
+		const input = prepareTranslation({ subject: '', lines: ['Please confirm your email address.'] });
+		const pending = translateWithFallback(ai, translationConfig(), 'zh-CN', input, false, 'en');
+		await vi.advanceTimersByTimeAsync(5500);
+		const result = await pending;
+		expect(result.lines).toEqual(['备用译文']);
+		expect(ai.run).toHaveBeenCalledTimes(2);
+		late[0]({ translated_text: '迟到的译文' });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(input.rows[1].parts[0]).toBe('备用译文');
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('keeps completed translations and the exact original of a timed-out paragraph', async () => {
+	vi.useFakeTimers();
+	try {
+		const input = prepareTranslation({ subject: 'Your verification code', lines: ['First line', 'Last line 765432'] });
+		ai.run.mockImplementation((model, params) => {
+			if (model !== MT_MODEL || params.text === 'Last line') return new Promise(() => {});
+			return Promise.resolve({ translated_text: '已翻译' });
+		});
+		const pending = translateWithFallback(ai, translationConfig(), 'zh-CN', input, false);
+		await vi.advanceTimersByTimeAsync(14000);
+		expect(await pending).toMatchObject({ partial: true, subject: '已翻译', lines: ['已翻译','Last line 765432'] });
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('does not cache a partial translation and retries missing content on a new request', async () => {
+	await env.db.prepare("UPDATE email SET subject='Verification code', text='Your verification code is 836291'").run();
+	ai.run.mockImplementation(async (model, params) => {
+		if (model !== MT_MODEL) throw new Error('3007: timeout');
+		return { translated_text: params.text === 'Verification code' ? '验证码' : '错误的数字 548387' };
+	});
+	expect(await request({}, { fast: true })).toMatchObject({ partial: true, lines: ['Your verification code is 836291'] });
+	expect(await env.db.prepare('SELECT count(*) AS n FROM translation_cache').first('n')).toBe(0);
+	ai.run.mockImplementation(async () => ({ translated_text: '验证码' }));
+	expect((await request({}, { fast: true })).cached).toBe(false);
+	expect((await request({}, { fast: true })).cached).toBe(true);
+});
+
+it('does not retry account quota errors on a second model', async () => {
+	ai.run.mockRejectedValue(new Error('3036: no credits'));
+	await expect(request({}, { fast: true }, 'test')).rejects.toMatchObject({ message: expect.stringContaining('3036') });
+	expect(ai.run).toHaveBeenCalledTimes(1);
+});
+
+it('reports both timings when neither provider answers the settings test, without exposing input', async () => {
+	vi.useFakeTimers();
+	try {
+		ai.run.mockImplementation(() => new Promise(() => {}));
+		const pending = request({}, { fast: true }, 'test').catch(err => err);
+		await vi.waitFor(() => expect(ai.run).toHaveBeenCalledOnce());
+		await vi.advanceTimersByTimeAsync(14000);
+		const error = await pending;
+		expect(error.code).toBe(504);
+		expect(error.message).toContain(MT_MODEL + ' · 5500 ms');
+		expect(error.message).toContain(config.model + ' · 8500 ms');
+		expect(error.message).not.toContain('confirm');
+		expect(vi.getTimerCount()).toBe(0);
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('rejects echoed test input and preserves the provider code if the fallback fails', async () => {
+	ai.run.mockImplementationOnce(async (_, { text }) => ({ translated_text: text }))
+		.mockRejectedValueOnce(new Error('3007: private wording'));
+	const error = await request({}, { fast: true }, 'test').catch(err => err);
+	expect(error.code).toBe(504);
+	expect(error.message).toContain(MT_MODEL);
+	expect(error.message).toContain('Cloudflare 3007');
+	expect(error.message).not.toContain('private wording');
+});
+
+it('probes browser support without downloading and keeps all identifiers on the device', async () => {
+	const translator = { translate: vi.fn(async () => '您的验证码是'), destroy: vi.fn() };
+	const create = vi.fn(async () => translator);
+	vi.stubGlobal('Translator', { availability: async () => 'downloadable', create });
+	try {
+		const { signal } = new AbortController();
+		const mail = {
+			text: 'Your verification code is ABCDEF\nYour verification code is 839014\nhttps://example.org/confirm?id=81',
+			code: 'ABCDEF'
+		};
+		const plan = await browserPlan(mail, 'zh-CN', 30000, signal);
+		expect(plan.availability).toBe('downloadable');
+		expect(create).not.toHaveBeenCalled();
+		const result = await translateInBrowser(plan, signal);
+		expect(result.engine).toBe('browser');
+		expect(result.lines).toEqual(['您的验证码是 ABCDEF', '您的验证码是 839014', 'https://example.org/confirm?id=81']);
+		expect(translator.translate).toHaveBeenCalledExactlyOnceWith('Your verification code is', { signal });
+		expect(translator.destroy).toHaveBeenCalledOnce();
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});
+
+it('does not treat a browser returning unchanged text as a translation', async () => {
+	const translator = { translate: async text => text, destroy: vi.fn() };
+	vi.stubGlobal('Translator', { availability: async () => 'available', create: async () => translator });
+	try {
+		const { signal } = new AbortController();
+		const mail = { text: 'Please confirm your email address.' };
+		expect(await browserPlan(mail, 'zh-CN', 3, signal)).toBeNull();
+		const plan = await browserPlan(mail, 'zh-CN', 30000, signal);
+		await expect(translateInBrowser(plan, signal)).rejects.toThrow();
+		expect(translator.destroy).toHaveBeenCalledOnce();
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});
+
+it('switches immediately when one direct call rejects while a sibling is stalled', async () => {
+	vi.useFakeTimers();
+	try {
+		ai.run.mockImplementation(async (model, params) => {
+			if (model !== MT_MODEL) return reply(['验证码', '请确认你的邮箱地址。']);
+			if (params.text === 'Verification code') throw new Error('5007: missing model');
+			return new Promise(() => {});
+		});
+		const input = prepareTranslation({ subject: 'Verification code', lines: ['Please confirm your email address.'] });
+		const pending = translateWithFallback(ai, translationConfig(), 'zh-CN', input, false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(ai.run).toHaveBeenCalledTimes(3);
+		expect((await pending).subject).toBe('验证码');
+		expect(vi.getTimerCount()).toBe(0);
 	} finally {
 		vi.useRealTimers();
 	}
