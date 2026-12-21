@@ -123,8 +123,15 @@ it('keeps HTML attributes and inert text, including when falling back on mismatc
 });
 
 it('fails closed on omitted markers, incomplete output, and model errors without caching them', async () => {
-	ai.run.mockResolvedValueOnce(reply(['Hello','Pay','Code'])).mockResolvedValueOnce(reply(['Hello'])).mockRejectedValueOnce(new Error('offline'));
-	for (let i = 0; i < 3; i++) await expect(request()).rejects.toMatchObject({ code: 502 });
+	ai.run.mockResolvedValueOnce(reply(['Hello','Pay','Code']))
+		.mockResolvedValueOnce({ response: 'T0: Hello\nT1: Pay 987654' })
+		.mockResolvedValueOnce(reply(['Hello']))
+		.mockResolvedValueOnce({ response: 'T0: Hello' })
+		.mockRejectedValueOnce(new Error('offline'));
+	await expect(request()).rejects.toMatchObject({ code: 502, message: expect.stringContaining('protected text') });
+	await expect(request()).rejects.toMatchObject({ code: 502, message: expect.stringContaining('incomplete paragraphs') });
+	await expect(request()).rejects.toMatchObject({ code: 502, message: expect.stringContaining('Workers AI request failed') });
+	expect(ai.run).toHaveBeenCalledTimes(5);
 	expect((await request()).cached).toBe(false);
 });
 
@@ -242,4 +249,78 @@ it('serves the result without waiting for KV and still registers cache persisten
 	complete();
 	await Promise.all(tasks);
 	expect((await request()).cached).toBe(true);
+});
+
+it('accepts alternative envelopes, language names and harmless placeholder spacing', async () => {
+	await env.db.prepare("UPDATE email SET text = 'Pay $10'").run();
+	ai.run.mockResolvedValueOnce({ result: { choices: [{ message: { content: [
+		{ type: 'text', text: '<think>private</think>\n```json\n' },
+		{ type: 'text', text: JSON.stringify({ source_language: 'English', translations: ['你好','支付 ⟦ 0 ⟧'] }) + '\n```' }
+	] } }] } });
+	expect(await request()).toMatchObject({ source: 'en', lines: ['支付 $10'] });
+	expect(ai.run.mock.calls[0][1]).not.toHaveProperty('response_format');
+	ai.run.mockResolvedValueOnce({ response: ['你好', '支付 ⟦0⟧'] });
+	expect(await request({ refresh: true })).toMatchObject({ source: 'und', lines: ['支付 $10'] });
+	expect(ai.run).toHaveBeenCalledTimes(2);
+});
+
+it('recovers malformed output without sending protected tokens or charging another request', async () => {
+	ai.run.mockResolvedValueOnce({ response: '{"lines":[' }).mockImplementationOnce(async (_, params) => {
+		const prose = params.messages[1].content;
+		expect(prose).not.toMatch(/836291|AB-1234|example\.org|123\.50|⟦/);
+		return { response: prose.replace('Hello', '你好').replace('Pay','支付').split('\n').reverse().join('\n') };
+	});
+	const res = await request({}, { daily: 1 });
+	expect(res.lines).toEqual(['支付 $123.50 to abc@example.org', '', res.input.lines[2]]);
+	expect(res.subject).toBe('你好');
+	expect((await request({}, { daily: 1 })).cached).toBe(true);
+	expect(ai.run).toHaveBeenCalledTimes(2);
+	expect(await env.db.prepare('SELECT used FROM translation_usage').first('used')).toBe(1);
+});
+
+it('uses a messages-only retry when a custom provider rejects JSON options', async () => {
+	ai.run.mockRejectedValueOnce(new Error('response_format is not supported'))
+		.mockImplementationOnce(async (_, params) => ({ response: params.messages[1].content.replace('Hello', '你好') }));
+	const result = await request({}, { model: '@cf/example/chat' });
+	expect(result.subject).toBe('你好');
+	expect(Object.keys(ai.run.mock.calls[1][1])).toEqual(['messages']);
+	expect(ai.run.mock.calls[1][0]).toBe('@cf/example/chat');
+});
+
+it('rejects missing, repeated or made-up fallback labels instead of caching partial mail', async () => {
+	for (const response of ['T0: Hello', 'T0: Hello\nT0: Hello', 'T99: Hello']) {
+		ai.run.mockResolvedValueOnce(reply(['wrong count'])).mockResolvedValueOnce({ response });
+		await expect(request()).rejects.toMatchObject({ code: 502, message: expect.stringContaining('incomplete paragraphs') });
+	}
+	expect((await request()).cached).toBe(false);
+});
+
+it.each([3036, 3040, 5035, 5018, 5007, 5028, 3007])('reports Cloudflare %i safely without retry', async code => {
+	const log = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	try {
+		ai.run.mockRejectedValueOnce(new Error(code + ': private text 836291'));
+		const err = await request().catch(e => e);
+		expect(err.code).toBe(code === 3007 ? 504 : 502);
+		expect(err.message).toContain('Cloudflare ' + code);
+		expect(JSON.stringify([log.mock.calls, err.message])).not.toMatch(/private text|836291/);
+		expect(ai.run).toHaveBeenCalledTimes(1);
+	} finally {
+		log.mockRestore();
+	}
+});
+
+it('keeps the original batch timeout across recovery requests', async () => {
+	vi.useFakeTimers();
+	try {
+		ai.run.mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve('bad'), 15000)))
+			.mockImplementationOnce(() => new Promise(() => {}));
+		const input = prepareTranslation({ subject: 'Hello', lines: [] });
+		const pending = translatePrepared(ai, config, 'zh-CN', input, false);
+		const check = expect(pending).rejects.toBeInstanceOf(TranslationTimeout);
+		await vi.advanceTimersByTimeAsync(20000);
+		await check;
+		expect(ai.run).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.useRealTimers();
+	}
 });
