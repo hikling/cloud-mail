@@ -42,16 +42,17 @@ function chunks(text) {
 }
 
 function planParts(items, budget) {
-	const jobs = new Map(), plans = [];
+	const jobs = new Map();
 	for (const item of items) {
 		const pieces = item.part.split(/(⟦\d+⟧)/g).flatMap(chunks);
-		const inputs = pieces.filter(s => /\p{L}/u.test(s)).map(s => s.trim());
-		const additions = new Set(inputs.filter(text => !jobs.has(text)));
-		if (jobs.size + additions.size > budget) continue;
-		for (const text of additions) jobs.set(text, null);
-		plans.push({ item, pieces, inputs });
+		const inputs = new Set(pieces.filter(s => /\p{L}/u.test(s)).map(s => s.trim()));
+		const additions = [...inputs].filter(text => !jobs.has(text));
+		if (!inputs.size || jobs.size + additions.length > budget) continue;
+		const plan = { item, pieces, pending: inputs.size };
+		for (const text of additions) jobs.set(text, { value: null, plans: [] });
+		for (const text of inputs) jobs.get(text).plans.push(plan);
 	}
-	return { jobs, plans };
+	return jobs;
 }
 
 function translatedText(result, original) {
@@ -71,11 +72,29 @@ export async function fastTranslate(ai, prepared, target, knownSource) {
 	const to = target === 'zh-CN' ? 'zh' : target;
 	if (!source || source === to) return null;
 	// Leave enough room for D1, KV and all potential chat fallback calls.
-	const { jobs, plans } = planParts(items, Math.min(MAX_SEGMENTS, 34 - prepared.batches.length));
+	const jobs = planParts(items, Math.min(MAX_SEGMENTS, 34 - prepared.batches.length));
 	if (!jobs.size) return null;
 
+	const completed = new Set();
 	const entries = jobs.keys();
-	let closed = false, error, timer;
+	let closed = false, error, timer, stop;
+	function accept(text, value) {
+		if (!value) return;
+		const job = jobs.get(text);
+		job.value = value;
+		const ready = [];
+		for (const plan of job.plans) {
+			if (--plan.pending) continue;
+			const { item, pieces } = plan;
+			item.row.parts[item.index] = pieces.map(piece => {
+				const key = piece.trim();
+				return jobs.has(key) ? piece.replace(key, () => jobs.get(key).value) : piece;
+			}).join('');
+			completed.add(item);
+			ready.push(item);
+		}
+		if (ready.length) prepared.report?.(ready, source);
+	}
 	async function consume() {
 		while (!closed) {
 			const { done, value: text } = entries.next();
@@ -83,7 +102,7 @@ export async function fastTranslate(ai, prepared, target, knownSource) {
 			try {
 				const result = await ai.run(MT_MODEL, { text, source_lang: source, target_lang: to });
 				if (closed) return;
-				jobs.set(text, translatedText(result, text));
+				accept(text, translatedText(result, text));
 			} catch (e) {
 				if (closed) return;
 				closed = true;
@@ -93,6 +112,8 @@ export async function fastTranslate(ai, prepared, target, knownSource) {
 	}
 	try {
 		const expired = new Promise(resolve => {
+			stop = () => { closed = true; resolve(); };
+			prepared.signal?.addEventListener('abort', stop, { once: true });
 			timer = setTimeout(() => {
 				error ??= new TranslationError('trTimeout');
 				resolve();
@@ -104,17 +125,8 @@ export async function fastTranslate(ai, prepared, target, knownSource) {
 		error = err;
 	} finally {
 		closed = true;
+		prepared.signal?.removeEventListener('abort', stop);
 		clearTimeout(timer);
-	}
-	const completed = new Set();
-	for (const { item, pieces, inputs } of plans) {
-		if (!inputs.every(s => jobs.get(s))) continue;
-		const value = pieces.map(piece => {
-			const text = piece.trim();
-			return jobs.has(text) ? piece.replace(text, () => jobs.get(text)) : piece;
-		}).join('');
-		item.row.parts[item.index] = value;
-		completed.add(item);
 	}
 	// A brand or a signature can legitimately stay unchanged. An entire
 	// response that just echoes the input should not count as a translation.

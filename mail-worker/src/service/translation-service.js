@@ -31,11 +31,12 @@ async function reserve(c, limit) {
 	if (!row) fail(c, 'trLimit', 429);
 }
 
-export async function translateMail(c, config, params, scope) {
+export async function translateMail(c, config, params, scope, { onProgress, signal } = {}) {
 	const ai = c.env.ai || c.env.AI;
 	if (!config.enabled || !ai?.run) fail(c, 'trUnavailable', 400);
 	const { emailId, target = config.target, refresh = false } = params || {};
 	if (typeof target !== 'string' || !Object.hasOwn(languages, target) || typeof refresh !== 'boolean') fail(c, 'trInvalid', 400);
+	const useCache = config.cache && scope !== 'test';
 	let mail;
 	if (scope === 'test') {
 		mail = { subject: '', text: target === 'en'
@@ -43,26 +44,37 @@ export async function translateMail(c, config, params, scope) {
 			: 'Please confirm your email address.' };
 	} else {
 		if (!Number.isSafeInteger(emailId) || emailId < 1) fail(c, 'trInvalid', 400);
-		const sql = 'SELECT subject, content, text, code FROM email WHERE email_id = ?';
-		mail = scope === 'all'
-			? await c.env.db.prepare(sql).bind(emailId).first()
-			: await c.env.db.prepare(sql + ' AND user_id = ? AND is_del = ?').bind(emailId, c.get('user').userId, isDel.NORMAL).first();
+		// Fetch a live cache reference in the same authorized read as the message.
+		// Never use a client-supplied cache key or need another D1 round trip.
+		const lookup = useCache && !refresh;
+		const cacheColumn = lookup ? `, (SELECT cache_key FROM translation_cache t
+			WHERE t.email_id = email.email_id AND t.target = ? AND t.expires > unixepoch()
+			ORDER BY t.rowid DESC LIMIT 1) AS cache_key` : '';
+		const args = lookup ? [target, emailId] : [emailId];
+		let sql = 'SELECT subject, content, text, code' + cacheColumn + ' FROM email WHERE email_id = ?';
+		if (scope !== 'all') {
+			sql += ' AND user_id = ? AND is_del = ?';
+			args.push(c.get('user').userId, isDel.NORMAL);
+		}
+		mail = await c.env.db.prepare(sql).bind(...args).first();
 		if (!mail) fail(c, 'trMissing', 404);
 	}
+	signal?.throwIfAborted();
 	const input = extractMail(mail);
 	const size = input.subject.length + input.lines.join('\n').length;
 	if (scope !== 'test' && size > config.maxChars) fail(c, 'trLong', 413);
-	const useCache = config.cache && scope !== 'test';
 	let fingerprint;
 	if (useCache) {
 		const bytes = new TextEncoder().encode(JSON.stringify([config.model, config.fast, config.skipSame, mail.code, input]));
 		fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))).join('-');
-		if (!refresh) {
-			const cached = await readTranslation(c.env, emailId, target, fingerprint).catch(() => null);
+		if (mail.cache_key) {
+			const cached = await readTranslation(c.env, mail.cache_key, fingerprint).catch(() => null);
 			if (cached) return { input, ...cached, cached: true };
 		}
 	}
-	const prepared = prepareTranslation(input, mail.code);
+	signal?.throwIfAborted();
+	const prepared = prepareTranslation(input, mail.code, onProgress);
+	prepared.signal = signal;
 	if (!prepared.batches.length) fail(c, 'trEmpty', 400);
 	if (prepared.batches.length > 32) fail(c, 'trLong', 413);
 	await reserve(c, config.daily);
@@ -75,6 +87,7 @@ export async function translateMail(c, config, params, scope) {
 			config.skipSame && !refresh && scope !== 'test', testSource, attempts);
 		if (attempts) output.details = testDetails(c, attempts);
 	} catch (err) {
+		signal?.throwIfAborted();
 		const key = errorKey(err);
 		const code = err instanceof TranslationError ? err.providerCode : undefined;
 		console.warn('Mail translation failed', {

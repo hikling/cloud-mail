@@ -27,7 +27,10 @@ function formatServerMessage(msg) {
 }
 
 http.interceptors.response.use(
-    (res) => {
+    async (res) => {
+        if (res.config?.responseType === 'stream' && res.config.readStream) {
+            res.data = await res.config.readStream(res.data)
+        }
         return new Promise((resolve, reject) => {
             const noMsg = res.config?.noMsg;
             const data = res.data;

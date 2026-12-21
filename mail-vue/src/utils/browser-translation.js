@@ -1,14 +1,6 @@
-import { mailTextNodes } from './mail-translation.js'
-
-function collectText(email) {
+function collectText(email, lines) {
     const subject = email.subject || ''
-    if (email.content) {
-        // A template is inert: inspecting text must not load images or follow links.
-        const template = document.createElement('template')
-        template.innerHTML = email.content
-        const lines = mailTextNodes(template.content).map(node => node.data.trim())
-        if (lines.length) return { html: true, subject, lines }
-    }
+    if (email.content) return lines?.length ? { html: true, subject, lines } : null
     return { html: false, subject, lines: (email.text || '').replace(/\r\n?/g, '\n').split('\n') }
 }
 
@@ -31,9 +23,10 @@ async function detectLanguage(sample, signal) {
     return null
 }
 
-export async function browserPlan(email, target, maxChars, signal) {
+export async function browserPlan(email, target, maxChars, signal, htmlLines) {
     if (!globalThis.Translator?.availability || (!email.content && !email.text)) return null
-    const input = collectText(email)
+    const input = collectText(email, htmlLines)
+    if (!input) return null
     const text = [input.subject, ...input.lines].join('\n')
     if (text.length > maxChars) return null
     const code = /^[a-zA-Z0-9-]{3,16}$/.test(email.code || '') ? '|' + email.code : ''
@@ -47,7 +40,7 @@ export async function browserPlan(email, target, maxChars, signal) {
     return { options, input, protectedText, availability }
 }
 
-export async function translateInBrowser(plan, signal, onProgress) {
+export async function translateInBrowser(plan, signal, onProgress, onPreview) {
     const { options, input, protectedText } = plan
     const translator = await Translator.create({
         ...options, signal,
@@ -59,8 +52,10 @@ export async function translateInBrowser(plan, signal, onProgress) {
     })
     try {
         const translated = new Map()
-        const result = []
-        for (const line of [input.subject, ...input.lines]) {
+        const preview = { input, subject: input.subject, lines: input.lines.slice(), engine: 'browser',
+            source: options.sourceLanguage, partial: true }
+        const originals = [input.subject, ...input.lines]
+        for (const [index, line] of originals.entries()) {
             let output = ''
             const parts = line.split(protectedText)
             for (let i = 0; i < parts.length; i++) {
@@ -78,9 +73,13 @@ export async function translateInBrowser(plan, signal, onProgress) {
                 }
                 output += part.replace(key, () => translated.get(key))
             }
-            result.push(output)
+            signal.throwIfAborted()
+            if (output === line) continue
+            if (index === 0) preview.subject = output
+            else preview.lines[index - 1] = output
+            onPreview?.(preview, index)
         }
-        const [subject, ...lines] = result
+        const { subject, lines } = preview
         if (subject === input.subject && lines.every((line, i) => line === input.lines[i])) {
             throw new Error('Local translation returned the original')
         }

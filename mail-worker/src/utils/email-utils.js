@@ -32,8 +32,8 @@ function decodeHtmlEntities(str) {
 			const code = parseInt(hex, 16);
 			return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '';
 		}
-		const mapped = HTML_ENTITY_MAP[named.toLowerCase()];
-		return mapped !== undefined ? mapped : match;
+		const name = named.toLowerCase();
+		return Object.hasOwn(HTML_ENTITY_MAP, name) ? HTML_ENTITY_MAP[name] : match;
 	});
 }
 
@@ -69,7 +69,7 @@ const emailUtils = {
 		return text
 			.split('\n')
 			.map(line => {
-				return line.replace(/[\u200B-\u200F\uFEFF\u034F\u00A0\u3000\u00AD]/g, '')
+				return line.replace(/[\u034F\u200B-\u200F\uFEFF\u00AD]/gu, '')
 					.replace(/\s+/g, ' ')
 					.trim();
 			})

@@ -6,12 +6,19 @@ import { cors } from 'hono/cors';
 
 app.use('*', cors());
 
+// Private API data stays out of browser and intermediary response caches.
+// Static assets have a separate route and retain their existing cache policy.
+app.use('*', async (c, next) => {
+	c.header('Cache-Control', 'private, no-store');
+	c.header('X-Content-Type-Options', 'nosniff');
+	await next();
+});
+
 app.onError((err, c) => {
 	if (err.name === 'BizError') {
-		console.log(err.message);
 		return c.json(result.fail(err.message, err.code));
 	}
-	console.error(err);
+	console.error('Unexpected API failure', { method: c.req.method, type: err.name });
 
 	if (err.message === `Cannot read properties of undefined (reading 'get')` ||
 		err.message === `Cannot read properties of undefined (reading 'put')`) {

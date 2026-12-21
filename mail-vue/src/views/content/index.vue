@@ -64,7 +64,7 @@
         </h1>
         <div class="translation-bar glass-card" v-if="enabled && data" aria-live="polite">
           <Icon icon="lucide:languages" width="17" />
-          <span v-if="data.partial" role="status" class="partial-note">{{ $t('tr.partial') }}</span>
+          <span v-if="!busy && (data.partial || (active && mailBody?.partial))" role="status" class="partial-note">{{ $t('tr.partial') }}</span>
           <span v-if="data.engine === 'browser'">{{ $t('tr.local') }}</span>
           <span v-if="data.skipped">{{ $t('tr.same') }}</span>
           <span v-else-if="data.source && data.source !== 'und'">{{ languages[data.source] || data.source }} →</span>
@@ -120,8 +120,7 @@
             <loading />
           </div>
           <el-scrollbar v-else class="htm-scrollbar">
-            <pre v-if="active && !active.input.html" class="email-text">{{ translationText(active, mode) }}</pre>
-            <ShadowHtml v-else-if="email.content" class="shadow-html" :html="formatImage(email.content)"
+            <ShadowHtml v-if="email.content" ref="mailBody" class="shadow-html" :html="formatImage(email.content)"
                         :translation="active" :mode="mode" />
             <pre v-else-if="active" class="email-text">{{ translationText(active, mode) }}</pre>
             <pre v-else class="email-text">{{ email.text }}</pre>
@@ -234,8 +233,9 @@ const email = computed(() => emailStore.contentData.email || {
   recipient: '[]',
 })
 
+const mailBody = ref(null)
 const { enabled, target, mode, data, active, busy, error, translate, toggle, cancel,
-  progress, downloadPlan, installTranslation } = useTranslation(email)
+  progress, downloadPlan, installTranslation } = useTranslation(email, mailBody)
 const translateLabel = computed(() => t(busy.value ? 'tr.cancel' : active.value ? 'tr.showOriginal' : 'tr.translate'))
 
 const ccText = computed(() => formateReceive(email.value.cc))

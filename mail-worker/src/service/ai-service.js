@@ -1,5 +1,6 @@
 import { settingConst } from '../const/entity-const';
 
+const CODE_TIMEOUT_MS = 5000;
 const DEFAULT_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
 const OTP_KEYWORD_RE = /(?:verification\s*code|security\s*code|login\s*code|auth(?:entication)?\s*code|one[- ]time\s*(?:password|passcode|code)|confirm(?:ation)?\s*code|passcode|\botp\b|\bpin\b|\bcode\b|验证码|校验码|动态码|安全码|认证码|確認コード|認証コード|ワンタイム|コード)/i;
 
@@ -252,9 +253,11 @@ const aiService = {
 		}
 
 		const bodyText = normalizeBodyText(email);
-		if (!email?.subject && !bodyText) {
-			return '';
-		}
+		// Accepted codes always contain a digit. Avoid an AI call for prose,
+		// or when both the subject and the body explicitly state the same OTP.
+		if (!/\d/.test(email?.subject || '') && !/\d/.test(bodyText)) return '';
+		const subjectCode = findCodeNearKeyword(email?.subject || '');
+		if (subjectCode && subjectCode === findCodeNearKeyword(bodyText)) return subjectCode;
 
 		const ai = c?.env?.ai || c?.env?.AI;
 		if (!ai || typeof ai.run !== 'function') {
@@ -277,10 +280,16 @@ const aiService = {
 			}
 		];
 
+		// Mail delivery waits for extraction. Keep both attempts under one deadline.
+		let timer;
+		const deadline = new Promise((_, reject) => {
+			timer = setTimeout(() => reject(new Error('Code extraction timed out')), CODE_TIMEOUT_MS);
+		});
+		const run = options => Promise.race([ai.run(model, options), deadline]);
 		try {
 			let result;
 			try {
-				result = await ai.run(model, {
+				result = await run({
 					messages,
 					response_format: { type: 'json_object' },
 					temperature: 0,
@@ -288,8 +297,8 @@ const aiService = {
 				});
 			} catch (jsonModeError) {
 				// Some custom Workers AI models reject response_format; retry once with plain chat completion.
-				console.warn('AI JSON mode failed, retrying plain mode:', jsonModeError?.message || jsonModeError);
-				result = await ai.run(model, {
+				if (!/response_format|json mode|json_object/i.test(jsonModeError?.message || '')) throw jsonModeError;
+				result = await run({
 					messages,
 					temperature: 0,
 					max_tokens: 64
@@ -302,9 +311,12 @@ const aiService = {
 			}
 
 			return extractFallbackCode(email.subject, bodyText);
-		} catch (e) {
-			console.error('AI extractCode error:', e);
+		} catch {
+			// Raw provider errors can include the prompt and mail text.
+			console.warn('AI code extraction unavailable, using local detection');
 			return extractFallbackCode(email.subject, bodyText);
+		} finally {
+			clearTimeout(timer);
 		}
 	},
 

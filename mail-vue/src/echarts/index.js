@@ -6,11 +6,11 @@ import { BarChart,PieChart,LineChart,GaugeChart} from 'echarts/charts';
 import {
     TooltipComponent,
     GridComponent,
+    LegendComponent,
 } from 'echarts/components';
 // 标签自动布局、全局过渡动画等特性
 // 引入 Canvas 渲染器，注意引入 CanvasRenderer 或者 SVGRenderer 是必须的一步
 import { CanvasRenderer } from 'echarts/renderers';
-import { LegendComponent } from 'echarts/components';
 // 注册必须的组件
 echarts.use([
     GaugeChart,

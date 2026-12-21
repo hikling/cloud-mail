@@ -6,7 +6,7 @@
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
-import { applyTranslation } from '@/utils/mail-translation.js'
+import { createTranslationView } from '@/utils/mail-translation.js'
 import { sanitizeEmailHtml } from '@/utils/email-html.js'
 
 const BLOCKED_TAGS = new Set(['SCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'BASE', 'FRAME', 'FORM'])
@@ -66,6 +66,20 @@ const container = ref(null)
 const contentBox = ref(null)
 let shadowRoot = null
 let resizeObserver = null
+let view = null
+const partial = ref(false)
+
+function translationView() {
+  if (!view && shadowRoot) view = createTranslationView(shadowRoot.querySelector('.shadow-content'))
+  return view
+}
+
+function updateTranslation() {
+  if (props.translation) translationView()
+  partial.value = view?.render(props.translation, props.mode) || false
+}
+
+defineExpose({ originalLines: () => translationView()?.lines, partial })
 
 function decodeCssEscapes(css) {
   if (!css || !css.includes('\\')) return css
@@ -135,7 +149,7 @@ function updateContent() {
     image.loading = 'lazy'
     image.decoding = 'async'
   }
-  if (props.translation) applyTranslation(content, props.translation, props.mode)
+  view = null
   shadowRoot.replaceChildren(style, content)
 }
 
@@ -162,6 +176,7 @@ function autoScale() {
 onMounted(() => {
   shadowRoot = container.value.attachShadow({ mode: 'open' })
   updateContent()
+  updateTranslation()
   autoScale()
   if (contentBox.value && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => autoScale())
@@ -174,8 +189,9 @@ onBeforeUnmount(() => {
   resizeObserver = null
 })
 
-watch(() => [props.html, props.translation, props.mode], () => {
-  updateContent()
+watch([() => props.html, () => props.translation, () => props.mode], ([html], [oldHtml]) => {
+  if (html !== oldHtml) updateContent()
+  updateTranslation()
   autoScale()
 })
 </script>
