@@ -1,5 +1,6 @@
 import { env as bindings } from 'cloudflare:workers';
-import { test } from 'vitest';
+import { test, vi } from 'vitest';
+import emailUtils from '../src/utils/email-utils.js';
 import assert from 'node:assert/strict';
 
 import aiService from '../src/service/ai-service.js';
@@ -225,4 +226,48 @@ test('worker /attachments/* rejects unauthenticated requests with 403 and allows
 	const authRes = await worker.fetch(new Request('https://mail.example.com' + signedPath), env, {});
 	assert.equal(authRes.status, 200);
 	assert.match(authRes.headers.get('Cache-Control') || '', /^private,/);
+});
+
+test('short-circuits code extraction for non-numeric mail and matching subject/body codes', async () => {
+	const run = vi.fn();
+	const context = { env: { ai: { run } } };
+	assert.equal(await aiService.extractCode(context, { subject: 'Welcome', text: 'Hello' }, { aiCode: 0 }), '');
+	const message = { subject: 'Login code: 247851', text: 'Your verification code is 247851.' };
+	assert.equal(await aiService.extractCode(context, message, { aiCode: 0 }), '247851');
+	assert.equal(run.mock.calls.length, 0);
+});
+
+test('bounds stalled AI extraction and falls back locally without retrying a quota error', async () => {
+	vi.useFakeTimers();
+	const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+	try {
+		const run = vi.fn().mockReturnValueOnce(new Promise(() => {})).mockRejectedValueOnce(new Error('3036: message text'));
+		const request = () => aiService.extractCode({ env: { ai: { run } } },
+			{ subject: 'Login code', text: 'Verification code: 927361' }, { aiCode: 0 });
+		const slow = request();
+		await vi.advanceTimersByTimeAsync(5000);
+		assert.equal(await slow, '927361');
+		assert.equal(await request(), '927361');
+		assert.equal(run.mock.calls.length, 2);
+		assert.equal(vi.getTimerCount(), 0);
+		assert.ok(!JSON.stringify(warn.mock.calls).includes('message text'));
+	} finally {
+		warn.mockRestore();
+		vi.useRealTimers();
+	}
+});
+
+test('retries code extraction only for an unsupported JSON option', async () => {
+	const run = vi.fn().mockRejectedValueOnce(new Error('response_format unsupported'))
+		.mockResolvedValueOnce({ response: '{"code":"237951"}' });
+	const result = await aiService.extractCode({ env: { ai: { run } } },
+		{ subject: 'Welcome', text: 'Use 237951 to finish signing in.' }, { aiCode: 0 });
+	assert.equal(result, '237951');
+	assert.equal(run.mock.calls.length, 2);
+	assert.equal(run.mock.calls[1][1].response_format, undefined);
+});
+
+test('keeps word boundaries when preparing email summaries', () => {
+	assert.equal(emailUtils.formatText('Use\u00a0this\u3000code\u200b'), 'Use this code');
+	assert.equal(emailUtils.htmlToText('Hello&nbsp;there &unknown;'), 'Hello there &unknown;');
 });

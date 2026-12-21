@@ -164,19 +164,22 @@ let emailColumn = null
 let sendGauge = null
 let initTimer = null
 let first = true
+let mounted = false
 let boxKey = ref(0)
 let analysisDark = uiStore.dark
 
 const handleResize = () => {
-  setStyle()
+  if (!mounted || route.name !== 'analysis') return
   widthChange()
 }
 
 onMounted(() => {
+  mounted = true
   window.addEventListener('resize', handleResize)
   const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 
   analysisEcharts(timeZone).then(data => {
+    if (!mounted) return
     receiveTotal.value = data.numberCount.receiveTotal
     sendTotal.value = data.numberCount.sendTotal
     accountTotal.value = data.numberCount.accountTotal
@@ -206,6 +209,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  mounted = false
   window.removeEventListener('resize', handleResize)
   clearTimeout(initTimer)
   widthChange.cancel()
@@ -257,10 +261,6 @@ function initPicture() {
   })
 }
 
-function setStyle() {
-  emailColumnData.barWidth = window.innerWidth > 767 ? '40%' : '60%'
-}
-
 const measureCtx = document.createElement('canvas').getContext('2d');
 measureCtx.font = '12px sans-serif';
 
@@ -297,7 +297,9 @@ function createSenderPie() {
       backgroundColor: topic.value.background,
       borderColor: topic.value.splitLineColor,
       borderWidth: 1,
-      formatter: params => `${params.marker} ${params.name}： ${params.value} (${params.percent}%)`
+      // Render sender names as canvas text, without constructing HTML.
+      renderMode: 'richText',
+      formatter: params => `${params.name}： ${params.value} (${params.percent}%)`
     },
     legend: {
       type: 'scroll',

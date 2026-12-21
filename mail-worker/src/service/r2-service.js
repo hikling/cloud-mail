@@ -11,7 +11,7 @@ const r2Service = {
 		const setting = await settingService.query(c);
 		const { bucket, endpoint, s3AccessKey, s3SecretKey } = setting;
 
-		if (!!(bucket && endpoint && s3AccessKey && s3SecretKey)) {
+		if (bucket && endpoint && s3AccessKey && s3SecretKey) {
 			return 'S3';
 		}
 
