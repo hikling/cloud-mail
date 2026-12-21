@@ -3,7 +3,7 @@ import { parseHTML } from 'linkedom';
 import { languages } from './translation-config';
 import { TranslationError, providerError, readTranslationResult, validateBatch, recoveryRequest } from './translation-response';
 
-const ignored = 'head,script,style,noscript,template,iframe,object,embed,svg,math,code,pre[translate="no"],[hidden],[translate="no"]';
+const ignored = 'head,title,script,style,noscript,template,iframe,object,embed,form,svg,math,code,[hidden],[translate="no"]';
 
 export function extractMail(mail) {
 	const subject = mail.subject || '';
@@ -11,12 +11,30 @@ export function extractMail(mail) {
 		const { document } = parseHTML('<html><body>' + mail.content + '</body></html>');
 		const root = document.body;
 		root.normalize();
+		// Do not spend inference requests on the hidden preview copy of a mail.
+		const visibility = new Map([[root, true]]);
+		function visible(el) {
+			const path = [];
+			while (el && !visibility.has(el)) {
+				path.push(el);
+				el = el.parentElement;
+			}
+			let show = visibility.get(el) ?? true;
+			while (path.length) {
+				const current = path.pop();
+				const style = current.getAttribute('style') || '';
+				show = show && !current.matches(ignored) &&
+					!/(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:\.0+)?)\s*(?:!important\s*)?(?:;|$)/i.test(style);
+				visibility.set(current, show);
+			}
+			return show;
+		}
 		const lines = [];
 		const walker = document.createTreeWalker(root, 4);
 		let node;
 		while ((node = walker.nextNode())) {
 			const value = node.textContent.trim();
-			if (value && !node.parentElement?.closest(ignored)) lines.push(value);
+			if (value && visible(node.parentElement)) lines.push(value);
 		}
 		if (lines.length) return { html: true, subject, lines };
 	}
@@ -62,7 +80,7 @@ function splitText(text) {
 	return pieces;
 }
 
-export function prepareTranslation(input, code) {
+export function prepareTranslation(input, code, onProgress) {
 	// Repeated boilerplate in HTML mail needs only one translation.
 	const distinct = new Map();
 	const rows = [input.subject, ...input.lines].map(value => {
@@ -87,7 +105,34 @@ export function prepareTranslation(input, code) {
 		});
 	}
 	if (batch.length) batches.push(batch);
-	return { rows, batches };
+	if (!onProgress || (batches.length === 1 && batch.length === 1)) return { rows, batches };
+
+	// Each row may have several protected parts and appear in several places.
+	// Publish a row only once every part has passed its normal validation.
+	const positions = new Map();
+	rows.forEach((row, index) => {
+		if (!positions.has(row)) positions.set(row, { indices: [], pending: new Set() });
+		positions.get(row).indices.push(index);
+	});
+	for (const item of batches.flat()) positions.get(item.row).pending.add(item);
+	let sentInput = false;
+	function report(items, source) {
+		const changes = [];
+		for (const item of items) {
+			const { row } = item;
+			const { indices, pending } = positions.get(row);
+			pending.delete(item);
+			if (pending.size) continue;
+			const value = restore(row.parts.join(''), row.saved);
+			const index = indices[0];
+			if (value !== (index ? input.lines[index - 1] : input.subject)) changes.push([indices, value]);
+		}
+		if (changes.length) {
+			onProgress({ input: sentInput ? undefined : input, changes, source });
+			sentInput = true;
+		}
+	}
+	return { rows, batches, report };
 }
 
 const MAX_PARALLEL = 3;
@@ -102,8 +147,10 @@ function renderRows(rows, source) {
 }
 
 export async function translateWithFallback(ai, config, target, prepared, skipSame, knownSource, attempts) {
+	prepared.signal?.throwIfAborted();
 	const started = Date.now();
 	const fast = config.fast ? await fastTranslate(ai, prepared, target, knownSource) : null;
+	prepared.signal?.throwIfAborted();
 	if (fast) attempts?.push({ model: MT_MODEL, elapsedMs: Date.now() - started, error: fast.error });
 	const completed = fast?.completed || new Set();
 	if (['trAiQuota', 'trAiAccess', 'trAiBusy'].includes(fast?.error?.key)) {
@@ -135,6 +182,9 @@ export async function translatePrepared(ai, config, target, prepared, skipSame, 
 	const deadline = Date.now() + (options.budget || TOTAL_TIMEOUT_MS);
 	const controller = new AbortController();
 	const { signal } = controller;
+	const stop = () => controller.abort(prepared.signal.reason);
+	prepared.signal?.throwIfAborted();
+	prepared.signal?.addEventListener('abort', stop, { once: true });
 	const sources = new Array(prepared.batches.length);
 	let next = 0;
 	let retries = 0;
@@ -200,9 +250,10 @@ export async function translatePrepared(ai, config, target, prepared, skipSame, 
 				const result = await run(request);
 				data = { source: 'und', lines: recovery.read(result) };
 			}
-			if (!data) return null;
-			batch.forEach(({ row, index }, i) => { row.parts[index] = data.lines[i]; });
-			return data.source;
+			signal.throwIfAborted();
+			if (data) batch.forEach(({ row, index }, i) => { row.parts[index] = data.lines[i]; });
+			prepared.report?.(batch, data?.source || target);
+			return data?.source || null;
 		} finally {
 			clearTimeout(timer);
 			signal.removeEventListener('abort', onStop);
@@ -231,6 +282,8 @@ export async function translatePrepared(ai, config, target, prepared, skipSame, 
 			['trTimeout', 'trFormat', 'trProtection', 'trIncomplete', 'trAiService'].includes(err.key);
 		if (!recoverable || (!options.previousSource && !sources.some(Boolean))) throw err;
 		partial = true;
+	} finally {
+		prepared.signal?.removeEventListener('abort', stop);
 	}
 	const source = options.previousSource || sources.find(code => code && code !== 'und') || sources.find(Boolean);
 	if (!source) return { source: target, skipped: true };

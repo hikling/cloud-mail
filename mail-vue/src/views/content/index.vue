@@ -64,7 +64,7 @@
         </h1>
         <div class="translation-bar glass-card" v-if="enabled && data" aria-live="polite">
           <Icon icon="lucide:languages" width="17" />
-          <span v-if="data.partial || (active && mailBody?.partial)" role="status" class="partial-note">{{ $t('tr.partial') }}</span>
+          <span v-if="!busy && (data.partial || (active && mailBody?.partial))" role="status" class="partial-note">{{ $t('tr.partial') }}</span>
           <span v-if="data.engine === 'browser'">{{ $t('tr.local') }}</span>
           <span v-if="data.skipped">{{ $t('tr.same') }}</span>
           <span v-else-if="data.source && data.source !== 'und'">{{ languages[data.source] || data.source }} →</span>

@@ -8,7 +8,8 @@ import settingService from '../src/service/setting-service';
 import emailService from '../src/service/email-service';
 import { ensureSchema } from '../src/init/schema-migrations';
 import { translateMail } from '../src/service/translation-service';
-import { cleanTranslations } from '../src/service/translation-cache';
+import { readTranslationStream } from '../../mail-vue/src/utils/translation-stream';
+import { cleanTranslations, saveTranslation } from '../src/service/translation-cache';
 import { prepareTranslation, translatePrepared, translateWithFallback, TranslationTimeout } from '../src/service/translation-engine';
 import { MT_MODEL } from '../src/service/translation-fast';
 import { translationConfig } from '../src/service/translation-config';
@@ -218,6 +219,8 @@ it('guards HTTP endpoints and only translates database content, never client-sup
 		const headers = auth ? { Authorization: token } : {};
 		const body = method === 'POST' ? JSON.stringify({ emailId: 1, text: 'Untrusted body' }) : undefined;
 		const res = await worker.fetch(new Request('https://test.org/api/' + path, { method, headers, body }), c.env, {});
+		expect(res.headers.get('cache-control')).toContain('no-store');
+		expect(res.headers.get('x-content-type-options')).toBe('nosniff');
 		return res.json();
 	}
 	expect((await api('email/translate', false)).code).toBe(401);
@@ -575,4 +578,134 @@ it('switches immediately when one direct call rejects while a sibling is stalled
 	} finally {
 		vi.useRealTimers();
 	}
+});
+
+async function streamRequest() {
+	await settingService.set(c, { translation: { ...config, fast: true } });
+	c.req = { header: () => undefined };
+	c.env.jwt_secret = 'unit-test-only';
+	const credentials = { email: c.env.admin, password: 'test-password' };
+	await loginService.register(c, credentials);
+	const token = await loginService.login(c, credentials);
+	return (emailId = 1) => worker.fetch(new Request('https://test.org/api/email/translate', {
+		method: 'POST', headers: { Authorization: token }, body: JSON.stringify({ stream: true, emailId })
+	}), c.env, {});
+}
+
+it('shows a verified row while another is still pending, then serves the complete result from cache', async () => {
+	const open = await streamRequest();
+	await env.db.prepare("UPDATE email SET subject='', content=?").bind(
+		'<div style="display: none !important"><span>Hidden preview</span></div>' +
+		'<p>Your verification code is 836291.</p><p>Please confirm your email address.</p><p>Your verification code is 836291.</p>'
+	).run();
+	let finish;
+	ai.run.mockImplementation(async (model, params) => {
+		if (params.text === 'Your verification code is') return { translated_text: '验证码是' };
+		return new Promise(resolve => { finish = () => resolve({ translated_text: '请确认邮箱。' }); });
+	});
+	const response = await open();
+	expect(response.headers.get('cache-control')).toContain('no-store');
+	expect(response.headers.get('content-type')).toContain('application/x-ndjson');
+	const seen = [];
+	const final = readTranslationStream(response.body, preview => seen.push(preview));
+	await vi.waitFor(() => expect(seen).toHaveLength(1));
+	expect(seen[0].lines).toEqual(['验证码是 836291.', 'Please confirm your email address.', '验证码是 836291.']);
+	expect(ai.run).toHaveBeenCalledTimes(2);
+	expect(JSON.stringify(ai.run.mock.calls)).not.toMatch(/Hidden|836291/);
+	expect(await env.db.prepare('SELECT count(*) AS n FROM translation_cache').first('n')).toBe(0);
+	finish();
+	const result = await final;
+	expect(result.data.input).toEqual(seen[0].input);
+	expect(result.data.lines[1]).toBe('请确认邮箱。');
+	expect(seen[0].lines[1]).toBe('Please confirm your email address.');
+	const cached = await readTranslationStream((await open()).body, () => { throw new Error('unexpected preview'); });
+	expect(cached.data.cached).toBe(true);
+	expect(ai.run).toHaveBeenCalledTimes(2);
+	expect(await env.db.prepare('SELECT used FROM translation_usage').first('used')).toBe(1);
+	const missing = await readTranslationStream((await open(999)).body, vi.fn());
+	expect(missing.code).toBe(404);
+});
+
+it('cancels queued translations without starting a fallback or caching a partial response', async () => {
+	const abort = new AbortController();
+	const onProgress = vi.fn(() => abort.abort());
+	await env.db.prepare("UPDATE email SET subject='Your verification code', text=?")
+		.bind(['First', 'Second', 'Third', 'Fourth', 'Fifth', 'Sixth'].join('\n')).run();
+	ai.run.mockImplementation(async (model, params) => params.text === 'Your verification code'
+		? { translated_text: '验证码' } : new Promise(() => {}));
+	await expect(translateMail(c, { ...config, fast: true }, { emailId: 1 }, 'personal', {
+		signal: abort.signal, onProgress
+	})).rejects.toMatchObject({ name: 'AbortError' });
+	expect(onProgress).toHaveBeenCalledOnce();
+	expect(ai.run).toHaveBeenCalledTimes(4);
+	expect(await env.db.prepare('SELECT count(*) AS n FROM translation_cache').first('n')).toBe(0);
+});
+
+it('decodes split UTF-8, plain JSON and provider errors, and rejects interrupted streams', async () => {
+	const preview = { input: { subject: 'Test', lines: ['Title'] }, changes: [[[1], '标题']], source: 'en' };
+	const head = JSON.stringify({ preview }) + '\n';
+	const error = { code: 504, message: '等待超时' };
+	const bytes = new TextEncoder().encode(head + JSON.stringify(error));
+	const stream = new ReadableStream({
+		start(controller) {
+			for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+			controller.close();
+		}
+	});
+	const show = vi.fn();
+	expect(await readTranslationStream(stream, show)).toEqual(error);
+	expect(show.mock.calls[0][0].lines).toEqual(['标题']);
+	expect(await readTranslationStream(new Response('{"code":200,"data":{"cached":true}}').body, show))
+		.toEqual({ code: 200, data: { cached: true } });
+	await expect(readTranslationStream(new Response(head).body, show)).rejects.toThrow('Incomplete');
+});
+
+it('does not leak unverified parts of a split row into progress previews', async () => {
+	const input = { subject: '', lines: ['Your account '.repeat(230) + '836291'] };
+	const update = vi.fn();
+	const prepared = prepareTranslation(input, '836291', update);
+	const parts = prepared.batches.flat();
+	expect(parts.length).toBeGreaterThan(1);
+	parts[0].row.parts[0] = '你的账户';
+	prepared.report([parts[0]], 'en');
+	expect(update).not.toHaveBeenCalled();
+	prepared.report(parts.slice(1), 'en');
+	expect(update).toHaveBeenCalledOnce();
+	expect(update.mock.calls[0][0].changes[0][1]).toContain('836291');
+});
+
+it('cleans up an unindexed KV result if saving its metadata fails', async () => {
+	const kv = { put: vi.fn(async () => {}), delete: vi.fn(async () => {}) };
+	const db = { prepare: () => ({ bind: () => ({}) }), batch: async () => { throw new Error('storage offline'); } };
+	await expect(saveTranslation({ db, kv }, 1, 'zh-CN', 'fingerprint', {}, 1)).rejects.toThrow('storage offline');
+	expect(kv.delete).toHaveBeenCalledExactlyOnceWith(kv.put.mock.calls[0][0]);
+});
+
+it('keeps the same mail body in previews and the final result after an MT fallback', async () => {
+	await env.db.prepare("UPDATE email SET subject = 'Your account', text='Please confirm your email address.'").run();
+	ai.run.mockImplementation(async (model, params) => {
+		if (model === MT_MODEL) return { translated_text: params.text === 'Your account' ? '你的账户' : '' };
+		return reply(['请确认邮箱。']);
+	});
+	const updates = [];
+	const result = await translateMail(c, { ...config, fast: true }, { emailId: 1 }, 'personal',
+		{ onProgress: update => updates.push(update) });
+	expect(updates[0].input).toEqual(result.input);
+	expect(updates[0].changes).toEqual([[[0], '你的账户']]);
+	expect(updates[1].input).toBeUndefined();
+	expect(updates[1].changes).toEqual([[[1], '请确认邮箱。']]);
+	expect(result.subject).toBe('你的账户');
+	expect(result.lines).toEqual(['请确认邮箱。']);
+	expect(JSON.parse(ai.run.mock.calls[2][1].messages[1].content)).toEqual(['Please confirm your email address.']);
+});
+
+it('stops the remaining chat queue when the reader leaves', async () => {
+	const prepared = longMail();
+	const controller = new AbortController();
+	prepared.signal = controller.signal;
+	ai.run.mockImplementation(() => new Promise(() => {}));
+	const pending = translatePrepared(ai, config, 'zh-CN', prepared, false);
+	controller.abort();
+	await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+	expect(ai.run).toHaveBeenCalledTimes(3);
 });

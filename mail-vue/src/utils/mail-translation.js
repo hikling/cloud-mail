@@ -63,32 +63,33 @@ export function createTranslationView(root) {
     const nodes = visibleTextNodes(root)
     const originals = nodes.map(node => node.data)
     const lines = originals.map(text => text.trim())
-    const additions = []
+    const additions = new Map()
 
     function render(data, mode) {
-        for (const span of additions) span.remove()
-        additions.length = 0
         const translations = data && mode !== 'original' ? alignLines(lines, data) : null
         let partial = false
         nodes.forEach((node, i) => {
-            if (node.data !== originals[i]) node.data = originals[i]
-            if (!translations || !/\p{L}/u.test(lines[i])) return
-            const text = translations[i]
-            if (typeof text !== 'string' || !text.trim()) {
-                partial = true
+            const text = translations?.[i]
+            const valid = typeof text === 'string' && text.trim()
+            if (!/\p{L}/u.test(lines[i])) return
+            if (translations && !valid) partial = true
+            const changed = valid && text !== lines[i]
+            // Avoid resetting already translated paragraphs on every streamed update.
+            const value = changed && mode !== 'both' ? originals[i].replace(lines[i], () => text) : originals[i]
+            if (node.data !== value) node.data = value
+            let span = additions.get(i)
+            if (mode !== 'both' || !changed) {
+                span?.remove()
+                additions.delete(i)
                 return
             }
-            if (text === lines[i]) return
-            // Never interpret model output as markup or touch links and attributes.
-            if (mode === 'both') {
-                const span = root.ownerDocument.createElement('span')
+            if (!span) {
+                span = root.ownerDocument.createElement('span')
                 span.style.cssText = 'display:block;font-weight:600;margin:3px 0 6px'
-                span.textContent = text
                 node.after(span)
-                additions.push(span)
-            } else {
-                node.data = originals[i].replace(lines[i], () => text)
+                additions.set(i, span)
             }
+            if (span.textContent !== text) span.textContent = text
         })
         return partial
     }

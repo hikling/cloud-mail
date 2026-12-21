@@ -40,7 +40,7 @@ export async function browserPlan(email, target, maxChars, signal, htmlLines) {
     return { options, input, protectedText, availability }
 }
 
-export async function translateInBrowser(plan, signal, onProgress) {
+export async function translateInBrowser(plan, signal, onProgress, onPreview) {
     const { options, input, protectedText } = plan
     const translator = await Translator.create({
         ...options, signal,
@@ -52,8 +52,10 @@ export async function translateInBrowser(plan, signal, onProgress) {
     })
     try {
         const translated = new Map()
-        const result = []
-        for (const line of [input.subject, ...input.lines]) {
+        const preview = { input, subject: input.subject, lines: input.lines.slice(), engine: 'browser',
+            source: options.sourceLanguage, partial: true }
+        const originals = [input.subject, ...input.lines]
+        for (const [index, line] of originals.entries()) {
             let output = ''
             const parts = line.split(protectedText)
             for (let i = 0; i < parts.length; i++) {
@@ -71,9 +73,13 @@ export async function translateInBrowser(plan, signal, onProgress) {
                 }
                 output += part.replace(key, () => translated.get(key))
             }
-            result.push(output)
+            signal.throwIfAborted()
+            if (output === line) continue
+            if (index === 0) preview.subject = output
+            else preview.lines[index - 1] = output
+            onPreview?.(preview, index)
         }
-        const [subject, ...lines] = result
+        const { subject, lines } = preview
         if (subject === input.subject && lines.every((line, i) => line === input.lines[i])) {
             throw new Error('Local translation returned the original')
         }
