@@ -1,11 +1,11 @@
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { translateMail, MAIL_TIMEOUT_MS, FAST_MAIL_TIMEOUT_MS } from '@/request/translation.js'
 import { browserPlan, translateInBrowser } from '@/utils/browser-translation.js'
 import { useSettingStore } from '@/store/setting.js'
 import { useEmailStore } from '@/store/email.js'
 
-export function useTranslation(email) {
+export function useTranslation(email, mailBody) {
     const settings = useSettingStore()
     const store = useEmailStore()
     const { t } = useI18n()
@@ -40,7 +40,11 @@ export function useTranslation(email) {
                 // Reuse the reader's in-flight fetch. List previews can omit most of a message.
                 const detail = await store.loadDetail(email.value.emailId, store.contentData.delType === 'physics')
                 if (!detail || probe.signal.aborted) return null
-                const plan = await browserPlan(detail, language, config.value.maxChars, probe.signal)
+                // Wait for the full, sanitized HTML to be mounted before taking the snapshot.
+                if (detail.content) await nextTick()
+                if (probe.signal.aborted) return null
+                const lines = detail.content ? mailBody.value?.originalLines() : undefined
+                const plan = await browserPlan(detail, language, config.value.maxChars, probe.signal, lines)
                 if (!plan || probe.signal.aborted) return null
                 if (plan.availability === 'downloadable') {
                     downloadPlan.value = plan

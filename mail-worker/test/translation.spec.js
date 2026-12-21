@@ -13,7 +13,7 @@ import { prepareTranslation, translatePrepared, translateWithFallback, Translati
 import { MT_MODEL } from '../src/service/translation-fast';
 import { translationConfig } from '../src/service/translation-config';
 import { browserPlan, translateInBrowser } from '../../mail-vue/src/utils/browser-translation';
-import { applyTranslation } from '../../mail-vue/src/utils/mail-translation';
+import { createTranslationView } from '../../mail-vue/src/utils/mail-translation';
 
 let c, ai, config;
 const request = (params = {}, options = {}, scope = 'personal') =>
@@ -105,7 +105,7 @@ it('rejects disabled, invalid, missing and too long messages before calling AI',
 	expect(ai.run).not.toHaveBeenCalled();
 });
 
-it('keeps HTML attributes and inert text, including when falling back on mismatched nodes', async () => {
+it('keeps HTML attributes and treats translations as inert text on repeated renders', async () => {
 	const html = '<style>body{color:red}</style><p>Hello &amp; welcome</p><a href="https://test.org/reset">Pay</a><img src="cid:one">';
 	await env.db.prepare('UPDATE email SET content = ?').bind(html).run();
 	const result = await request();
@@ -115,14 +115,74 @@ it('keeps HTML attributes and inert text, including when falling back on mismatc
 		const { document } = parseHTML('<html><body>' + html + '</body></html>');
 		document.body.normalize();
 		result.lines[1] = '<img src="unsafe">';
-		applyTranslation(document.body, result, mode);
+		const view = createTranslationView(document.body);
+		view.render(result, mode);
 		expect(document.body.querySelector('a').getAttribute('href')).toBe('https://test.org/reset');
 		expect(document.body.querySelectorAll('img')).toHaveLength(1);
 		expect(document.body.textContent).toContain('你好');
 		expect(document.body.textContent.includes('Hello')).toBe(mode === 'both');
-		applyTranslation(document.body, result, mode);
-		expect(document.body.querySelector('img')).toBeNull();
+		view.render(result, mode);
+		expect(document.body.querySelectorAll('img')).toHaveLength(1);
+		expect(document.body.querySelector('a').textContent).toBe((mode === 'both' ? 'Pay' : '') + '<img src="unsafe">');
 	}
+});
+
+it('translates the visible reader nodes in place without flattening the login email', async () => {
+	const html = '<html><head><title>Brand</title></head><body>' +
+		'<div style="display:none"><p>Hidden preview</p></div><span hidden>Preview</span>' +
+		'<table><tr><td><img src="cid:logo"></td></tr>' +
+		'<tr><td class="intro">Hello, Alex.</td></tr>' +
+		'<tr><td><div>Login code</div><div style="background:#eee" class="code">875014</div></td></tr>' +
+		'<tr><td><a href="https://example.org">Open account</a></td></tr></table></body></html>';
+	const { document } = parseHTML(html);
+	const body = document.body;
+	const original = body.innerHTML;
+	const logo = body.querySelector('img');
+	const code = body.querySelector('.code');
+	const view = createTranslationView(body);
+	expect(view.lines).toEqual(['Hello, Alex.', 'Login code', '875014', 'Open account']);
+	const translated = ['你好，亚历克斯。', '登录验证码', '875014', '打开账户'];
+	const translate = vi.fn(async text => translated[view.lines.indexOf(text)]);
+	vi.stubGlobal('Translator', { availability: async () => 'available', create: async () => ({ translate, destroy() {} }) });
+	vi.stubGlobal('LanguageDetector', { availability: async () => 'available', create: async () => ({
+		detect: async () => [{ detectedLanguage: 'en', confidence: 1 }], destroy() {}
+	}) });
+	try {
+		const { signal } = new AbortController();
+		const plan = await browserPlan({ content: html, text: 'Plain preview' }, 'zh-CN', 30000, signal, view.lines);
+		const result = await translateInBrowser(plan, signal);
+		expect(translate.mock.calls.map(call => call[0])).toEqual(['Hello, Alex.', 'Login code', 'Open account']);
+		for (const mode of ['translated', 'both', 'both', 'translated']) {
+			expect(view.render(result, mode)).toBe(false);
+			expect(body.querySelector('.intro').textContent).toBe((mode === 'both' ? 'Hello, Alex.' : '') + translated[0]);
+			expect(body.querySelector('img')).toBe(logo);
+			expect(body.querySelector('.code')).toBe(code);
+			expect(code.textContent).toBe('875014');
+			expect(body.querySelector('p').textContent).toBe('Hidden preview');
+			expect(body.querySelector('a').getAttribute('href')).toBe('https://example.org');
+		}
+		view.render(null, 'original');
+		expect(body.innerHTML).toBe(original);
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});
+
+it('uses unambiguous matches for mismatched HTML and keeps unmatched text in place', () => {
+	const { document } = parseHTML('<html><body><img src="cid:logo"><div style="display:none">Hidden</div>' +
+		'<p>Hello&nbsp;world</p><p>Keep this</p><p>Open</p><button>Sign in</button></body></html>');
+	const body = document.body;
+	const view = createTranslationView(body);
+	const result = {
+		input: { html: true, lines: ['Hidden', 'Hello world', 'Open', 'Open', 'Sign in'] },
+		lines: ['私密预览', '你好', '打开', '营业中', '登录']
+	};
+	expect(view.render(result, 'translated')).toBe(true);
+	expect([...body.querySelectorAll('p')].map(p => p.textContent)).toEqual(['你好', 'Keep this', 'Open']);
+	expect(body.querySelector('button').textContent).toBe('登录');
+	expect(body.querySelector('img').getAttribute('src')).toBe('cid:logo');
+	expect(body.querySelector('div').textContent).toBe('Hidden');
+	expect(body.textContent).not.toContain('私密预览');
 });
 
 it('fails closed on omitted markers, incomplete output, and model errors without caching them', async () => {

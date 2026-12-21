@@ -1,14 +1,6 @@
-import { mailTextNodes } from './mail-translation.js'
-
-function collectText(email) {
+function collectText(email, lines) {
     const subject = email.subject || ''
-    if (email.content) {
-        // A template is inert: inspecting text must not load images or follow links.
-        const template = document.createElement('template')
-        template.innerHTML = email.content
-        const lines = mailTextNodes(template.content).map(node => node.data.trim())
-        if (lines.length) return { html: true, subject, lines }
-    }
+    if (email.content) return lines?.length ? { html: true, subject, lines } : null
     return { html: false, subject, lines: (email.text || '').replace(/\r\n?/g, '\n').split('\n') }
 }
 
@@ -31,9 +23,10 @@ async function detectLanguage(sample, signal) {
     return null
 }
 
-export async function browserPlan(email, target, maxChars, signal) {
+export async function browserPlan(email, target, maxChars, signal, htmlLines) {
     if (!globalThis.Translator?.availability || (!email.content && !email.text)) return null
-    const input = collectText(email)
+    const input = collectText(email, htmlLines)
+    if (!input) return null
     const text = [input.subject, ...input.lines].join('\n')
     if (text.length > maxChars) return null
     const code = /^[a-zA-Z0-9-]{3,16}$/.test(email.code || '') ? '|' + email.code : ''
