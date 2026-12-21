@@ -64,7 +64,7 @@
         <div class="translation-bar glass-card" v-if="enabled && data" aria-live="polite">
           <Icon icon="lucide:languages" width="17" />
           <span v-if="data.skipped">{{ $t('tr.same') }}</span>
-          <span v-else>{{ languages[data.source] || data.source }} →</span>
+          <span v-else-if="data.source && data.source !== 'und'">{{ languages[data.source] || data.source }} →</span>
           <el-select size="small" style="width: 126px" :model-value="target" :disabled="busy"
                      :aria-label="$t('tr.target')" @change="translate(false, $event)">
             <el-option v-for="(name,key) in languages" :key="key" :label="name" :value="key"/>

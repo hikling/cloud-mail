@@ -1,3 +1,4 @@
+import { TranslationError } from './translation-response';
 import BizError from '../error/biz-error';
 import { t } from '../i18n/i18n';
 import { languages } from './translation-config';
@@ -57,11 +58,14 @@ export async function translateMail(c, config, params, scope) {
 	try {
 		output = await translatePrepared(ai, config, target, prepared, config.skipSame && !refresh && scope !== 'test');
 	} catch (err) {
-		const timedOut = err instanceof TranslationTimeout;
+		const key = err instanceof TranslationTimeout ? 'trTimeout'
+			: err instanceof TranslationError ? err.key : 'trFailed';
+		const code = err instanceof TranslationError ? err.providerCode : undefined;
 		console.warn('Mail translation failed', {
-			timedOut, batches: prepared.batches.length, elapsedMs: Date.now() - started
+			reason: key, providerCode: code, batches: prepared.batches.length, elapsedMs: Date.now() - started
 		});
-		fail(c, timedOut ? 'trTimeout' : 'trFailed', timedOut ? 504 : 502);
+		const status = key === 'trTimeout' ? 504 : key === 'trLong' ? 413 : 502;
+		throw new BizError(t(key, null, c) + (code ? ' (Cloudflare ' + code + ')' : ''), status);
 	}
 	if (useCache) {
 		const save = saveTranslation(c.env, emailId, target, fingerprint, output, config.days)
