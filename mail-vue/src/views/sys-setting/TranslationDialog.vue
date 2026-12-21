@@ -31,7 +31,9 @@
       <el-form-item :label="$t('tr.daily')">
         <el-input-number v-model="draft.daily" :min="1" :max="10000" :precision="0"/>
       </el-form-item>
-      <el-form-item :label="$t('tr.model')"><el-input v-model.trim="draft.model" placeholder="@cf/…"/></el-form-item>
+      <el-form-item :label="$t('tr.fast')"><el-switch v-model="draft.fast"/></el-form-item>
+      <p class="description" v-if="draft.fast">{{ $t('tr.fastInfo') }}</p>
+      <el-form-item :label="$t(draft.fast ? 'tr.fallbackModel' : 'tr.model')"><el-input v-model.trim="draft.model" placeholder="@cf/…"/></el-form-item>
     </el-form>
     <div class="controls">
       <el-button size="small" :disabled="busy || !settings.hasAi || !settings.translation.enabled || dirty" @click="test">
@@ -94,7 +96,13 @@ function save() {
 function test() {
   run(async () => {
     sample.value = ''
-    sample.value = (await testTranslation()).lines.join('\n')
+    try {
+      const result = await testTranslation(draft.value.fast)
+      const details = result.details || (result.engine ? result.engine + ' · ' + result.elapsedMs + ' ms' : '')
+      sample.value = [...result.lines, details].join('\n')
+    } catch (err) {
+      sample.value = typeof err?.code === 'number' && err.message ? err.message : t('tr.testUnavailable')
+    }
   })
 }
 
@@ -114,5 +122,5 @@ async function clearCache() {
 .el-input-number { max-width: 100%; }
 .controls { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .controls .el-button { margin: 0; }
-.sample { padding: 12px; background: var(--surface-subtle); border-radius: 8px; overflow-wrap: anywhere; }
+.sample { white-space: pre-wrap; padding: 12px; background: var(--surface-subtle); border-radius: 8px; overflow-wrap: anywhere; }
 </style>

@@ -324,7 +324,8 @@ const settingService = {
 			hasAi: settingRow.hasAi,
 			translation: {
 				enabled: settingRow.translation.enabled, auto: settingRow.translation.auto,
-				target: settingRow.translation.target, mode: settingRow.translation.mode
+				target: settingRow.translation.target, mode: settingRow.translation.mode,
+				fast: settingRow.translation.fast, maxChars: settingRow.translation.maxChars
 			},
 			manyEmail: settingRow.manyEmail,
 			addEmail: settingRow.addEmail,

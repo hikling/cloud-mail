@@ -2,12 +2,25 @@ import { TranslationError } from './translation-response';
 import BizError from '../error/biz-error';
 import { t } from '../i18n/i18n';
 import { languages } from './translation-config';
-import { extractMail, prepareTranslation, translatePrepared, TranslationTimeout } from './translation-engine';
+import { extractMail, prepareTranslation, translateWithFallback, TranslationTimeout } from './translation-engine';
 import { readTranslation, saveTranslation } from './translation-cache';
 import { isDel } from '../const/entity-const';
 
 function fail(c, key, status) {
 	throw new BizError(t(key, null, c), status);
+}
+
+function errorKey(err) {
+	if (err instanceof TranslationTimeout) return 'trTimeout';
+	return err instanceof TranslationError ? err.key : 'trFailed';
+}
+
+function testDetails(c, attempts) {
+	return attempts.map(({ model, elapsedMs, error }) => {
+		const reason = error ? ' · ' + t(errorKey(error), null, c) : '';
+		const code = error?.providerCode ? ' (Cloudflare ' + error.providerCode + ')' : '';
+		return model + ' · ' + elapsedMs + ' ms' + reason + code;
+	}).join('\n');
 }
 
 async function reserve(c, limit) {
@@ -25,9 +38,9 @@ export async function translateMail(c, config, params, scope) {
 	if (typeof target !== 'string' || !Object.hasOwn(languages, target) || typeof refresh !== 'boolean') fail(c, 'trInvalid', 400);
 	let mail;
 	if (scope === 'test') {
-		mail = { subject: 'Cloud Mail', text: target === 'en'
-			? '你的验证码是 836291，有效期为 10 分钟。'
-			: 'Your verification code is 836291. It expires in 10 minutes.' };
+		mail = { subject: '', text: target === 'en'
+			? '请确认你的邮箱地址。'
+			: 'Please confirm your email address.' };
 	} else {
 		if (!Number.isSafeInteger(emailId) || emailId < 1) fail(c, 'trInvalid', 400);
 		const sql = 'SELECT subject, content, text, code FROM email WHERE email_id = ?';
@@ -42,7 +55,7 @@ export async function translateMail(c, config, params, scope) {
 	const useCache = config.cache && scope !== 'test';
 	let fingerprint;
 	if (useCache) {
-		const bytes = new TextEncoder().encode(JSON.stringify([config.model, config.skipSame, mail.code, input]));
+		const bytes = new TextEncoder().encode(JSON.stringify([config.model, config.fast, config.skipSame, mail.code, input]));
 		fingerprint = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))).join('-');
 		if (!refresh) {
 			const cached = await readTranslation(c.env, emailId, target, fingerprint).catch(() => null);
@@ -53,25 +66,29 @@ export async function translateMail(c, config, params, scope) {
 	if (!prepared.batches.length) fail(c, 'trEmpty', 400);
 	if (prepared.batches.length > 32) fail(c, 'trLong', 413);
 	await reserve(c, config.daily);
+	const attempts = scope === 'test' ? [] : undefined;
 	let output;
 	const started = Date.now();
 	try {
-		output = await translatePrepared(ai, config, target, prepared, config.skipSame && !refresh && scope !== 'test');
+		const testSource = scope === 'test' ? (target === 'en' ? 'zh' : 'en') : undefined;
+		output = await translateWithFallback(ai, config, target, prepared,
+			config.skipSame && !refresh && scope !== 'test', testSource, attempts);
+		if (attempts) output.details = testDetails(c, attempts);
 	} catch (err) {
-		const key = err instanceof TranslationTimeout ? 'trTimeout'
-			: err instanceof TranslationError ? err.key : 'trFailed';
+		const key = errorKey(err);
 		const code = err instanceof TranslationError ? err.providerCode : undefined;
 		console.warn('Mail translation failed', {
 			reason: key, providerCode: code, batches: prepared.batches.length, elapsedMs: Date.now() - started
 		});
 		const status = key === 'trTimeout' ? 504 : key === 'trLong' ? 413 : 502;
+		if (attempts?.length) throw new BizError(testDetails(c, attempts), status);
 		throw new BizError(t(key, null, c) + (code ? ' (Cloudflare ' + code + ')' : ''), status);
 	}
-	if (useCache) {
+	if (useCache && !output.partial) {
 		const save = saveTranslation(c.env, emailId, target, fingerprint, output, config.days)
 			.catch(() => console.warn('Unable to cache translation'));
 		if (c.executionCtx?.waitUntil) c.executionCtx.waitUntil(save);
 		else await save;
 	}
-	return { input, ...output, cached: false };
+	return { input, ...output, cached: false, elapsedMs: Date.now() - started };
 }
